@@ -1,0 +1,2 @@
+# vnpy_ftshare
+VeighNa量化平台的FtShare数据服务接口
