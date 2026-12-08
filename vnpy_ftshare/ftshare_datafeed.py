@@ -324,7 +324,9 @@ class FtshareDatafeed(BaseDatafeed):
             return False
 
         try:
-            self.get_client()
+            client: FtshareClient = self.get_client()
+            # 尝试查询交易日，确认连接与密钥有效
+            client.nth_trade_date(n=1)
         except Exception as ex:
             output(f"FTShare数据服务初始化失败：{ex}")
             return False

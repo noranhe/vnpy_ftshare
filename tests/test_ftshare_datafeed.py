@@ -86,6 +86,10 @@ class FakeFtshareClient:
         """模拟期货实时分钟 K。"""
         return self._record("futures_minutes_realtime", kwargs)
 
+    def nth_trade_date(self, **kwargs: object) -> object:
+        """模拟交易日探活接口。"""
+        return self._record("nth_trade_date", kwargs)
+
 
 def _make_feed(
     monkeypatch: pytest.MonkeyPatch,
@@ -519,4 +523,30 @@ def test_today_appends_realtime_minute(
         "stock_minutes",
         "stock_realtime_minute_kline",
     ]
+
+
+def test_init_probes_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 init 通过 nth_trade_date(n=1) 校验密钥。"""
+    fake_ok: FakeFtshareClient = FakeFtshareClient()
+    fake_ok.responses["nth_trade_date"] = [{"nth_trade_date": "2026-12-07"}]
+    feed_ok: FtshareDatafeed = _make_feed(monkeypatch, fake_ok)
+    feed_ok.inited = False
+
+    logs_ok: list[str] = []
+    assert feed_ok.init(logs_ok.append) is True
+    assert feed_ok.inited is True
+    assert logs_ok == []
+    assert fake_ok.calls == [("nth_trade_date", {"n": 1})]
+
+    fake_err: FakeFtshareClient = FakeFtshareClient()
+    fake_err.responses["nth_trade_date"] = [
+        FtshareHTTPError(401, "https://example", "HTTP 401: invalid api key")
+    ]
+    feed_err: FtshareDatafeed = _make_feed(monkeypatch, fake_err)
+    feed_err.inited = False
+
+    logs_err: list[str] = []
+    assert feed_err.init(logs_err.append) is False
+    assert feed_err.inited is False
+    assert logs_err == ["FTShare数据服务初始化失败：HTTP 401: invalid api key"]
 
