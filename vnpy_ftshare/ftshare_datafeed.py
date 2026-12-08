@@ -244,33 +244,27 @@ def split_calendar_windows(
     return windows
 
 
-def extract_realtime_rows(raw_result: object) -> list[dict[str, object]]:
+def extract_realtime_rows(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """展开FTShare实时分钟接口的嵌套响应结构（[{symbol, items: [...]}]）。"""
-    rows: list[dict[str, object]] = []
-    entries: list[dict[str, object]] = cast(list[dict[str, object]], raw_result)
+    rows: list[dict[str, Any]] = []
     for entry in entries:
-        nested: object = entry.get("items")
-        if isinstance(nested, list):
-            rows.extend(cast(list[dict[str, object]], nested))
+        items: list[dict[str, Any]] | None = entry.get("items")
+        if isinstance(items, list):
+            rows.extend(items)
     return rows
 
 
 def parse_minutes(
     req: HistoryRequest,
-    rows: list[dict[str, object]],
+    rows: list[dict[str, Any]],
     time_key: str,
     turnover_key: str,
 ) -> list[BarData]:
-    """按结束时点字段把分钟原始行转换为VeighNa开始时点的1分钟K线。"""
+    """按开始时点字段把分钟原始行转换为VeighNa的1分钟K线。"""
     data: list[BarData] = []
-    row: Any
     for row in rows:
-        end_ms: int = int(row[time_key])
-        # 接口时间戳是K线结束时点，前移1分钟得到VeighNa开始时点
-        dt: datetime = (
-            datetime.fromtimestamp(end_ms / 1000.0, tz=CHINA_TZ)
-            - timedelta(minutes=1)
-        )
+        ts_ms: int = int(row[time_key])
+        dt: datetime = datetime.fromtimestamp(ts_ms / 1000.0, tz=CHINA_TZ)
         open_interest: float = 0.0
         if "open_interest" in row:
             open_interest = float(row["open_interest"])
@@ -306,7 +300,7 @@ def merge_minute_bars(
         if bar.datetime not in bars:
             bars[bar.datetime] = bar
 
-    return list(bars.values())
+    return [bars[dt] for dt in sorted(bars)]
 
 
 class FtshareDatafeed(BaseDatafeed):
@@ -402,7 +396,7 @@ class FtshareDatafeed(BaseDatafeed):
         if resolved.is_dominant:
             rule_version = "v1"
 
-        raw: object = self.call_api(
+        rows: list[dict[str, Any]] = self.call_api(
             "futures_daily_kline",
             symbol=resolved.ft_symbol,
             start_date=start.strftime("%Y%m%d"),
@@ -414,8 +408,7 @@ class FtshareDatafeed(BaseDatafeed):
         )
 
         data: list[BarData] = []
-        row: Any
-        for row in cast(list[dict[str, object]], raw):
+        for row in rows:
             trade_date_int: int = int(row["trade_date"])
             bar_date: date = datetime.strptime(str(trade_date_int), "%Y%m%d").date()
             bar: BarData = BarData(
@@ -450,9 +443,9 @@ class FtshareDatafeed(BaseDatafeed):
             start, end, SECURITY_DAILY_WINDOW_DAYS
         )
 
-        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, object]]:
+        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
             win_start, win_end = window
-            raw: object = self.call_api(
+            return self.call_api(
                 method_name,
                 symbol=resolved.ft_symbol,
                 interval_unit="day",
@@ -460,10 +453,8 @@ class FtshareDatafeed(BaseDatafeed):
                 until_ts_millis=int(win_end.timestamp() * 1000),
                 as_dataframe=False,
             )
-            return cast(list[dict[str, object]], raw)
 
         data: list[BarData] = []
-        row: Any
         for row in self.fetch_windows(windows, fetch_window):
             ts_ms: int = int(row["ts_millis"])
             bar_date: date = datetime.fromtimestamp(ts_ms / 1000.0, tz=CHINA_TZ).date()
@@ -515,8 +506,8 @@ class FtshareDatafeed(BaseDatafeed):
         now: datetime,
     ) -> list[BarData]:
         """查询期货历史1分钟K线。"""
-        # 期货分钟时间戳为K线结束时点，查询截止时间多留1分钟以覆盖最后一根K线
-        hist_end: datetime = end + timedelta(minutes=1)
+        # 期货接口与VeighNa均使用K线开始时点，历史查询截止时间直接对齐end
+        hist_end: datetime = end
 
         # 16:30前期货历史分钟接口禁止查询当日自然日，历史窗口截断到昨日末尾
         today: date = now.date()
@@ -531,9 +522,9 @@ class FtshareDatafeed(BaseDatafeed):
             start, hist_end, FUTURES_MINUTE_WINDOW_DAYS
         )
 
-        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, object]]:
+        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
             win_start, win_end = window
-            raw: object = self.call_api(
+            return self.call_api(
                 "futures_minutes_single",
                 symbol=resolved.ft_symbol,
                 interval="1min",
@@ -542,9 +533,8 @@ class FtshareDatafeed(BaseDatafeed):
                 limit=FUTURES_MINUTE_LIMIT,
                 as_dataframe=False,
             )
-            return cast(list[dict[str, object]], raw)
 
-        rows: list[dict[str, object]] = self.fetch_windows(windows, fetch_window)
+        rows: list[dict[str, Any]] = self.fetch_windows(windows, fetch_window)
         return parse_minutes(req, rows, "datetime", "amount")
 
     def query_futures_intraday_minutes(
@@ -553,12 +543,12 @@ class FtshareDatafeed(BaseDatafeed):
         resolved: ResolvedInstrument,
     ) -> list[BarData]:
         """查询期货当日实时1分钟K线。"""
-        raw: object = self.call_api(
+        entries: list[dict[str, Any]] = self.call_api(
             "futures_minutes_realtime",
             symbols=resolved.ft_symbol,
             as_dataframe=False,
         )
-        rows: list[dict[str, object]] = extract_realtime_rows(raw)
+        rows: list[dict[str, Any]] = extract_realtime_rows(entries)
         return parse_minutes(req, rows, "datetime", "amount")
 
     def query_security_minute_bars(
@@ -596,9 +586,9 @@ class FtshareDatafeed(BaseDatafeed):
             start, end, SECURITY_MINUTE_WINDOW_DAYS
         )
 
-        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, object]]:
+        def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
             win_start, win_end = window
-            raw: object = self.call_api(
+            return self.call_api(
                 method_name,
                 symbol=resolved.ft_symbol,
                 interval_value=1,
@@ -606,10 +596,9 @@ class FtshareDatafeed(BaseDatafeed):
                 until_ts_millis=int(win_end.timestamp() * 1000),
                 as_dataframe=False,
             )
-            return cast(list[dict[str, object]], raw)
 
-        rows: list[dict[str, object]] = self.fetch_windows(windows, fetch_window)
-        return parse_minutes(req, rows, "ts_millis", "turnover")
+        rows: list[dict[str, Any]] = self.fetch_windows(windows, fetch_window)
+        return parse_minutes(req, rows, "ts_millis_open", "turnover")
 
     def query_security_intraday_minutes(
         self,
@@ -618,13 +607,13 @@ class FtshareDatafeed(BaseDatafeed):
     ) -> list[BarData]:
         """查询沪深京证券当日实时1分钟K线。"""
         method_name: str = SECURITY_REALTIME_METHODS[resolved.kind]
-        raw: object = self.call_api(
+        entries: list[dict[str, Any]] = self.call_api(
             method_name,
             symbols=resolved.ft_symbol,
             as_dataframe=False,
         )
-        rows: list[dict[str, object]] = extract_realtime_rows(raw)
-        return parse_minutes(req, rows, "ts_millis", "turnover")
+        rows: list[dict[str, Any]] = extract_realtime_rows(entries)
+        return parse_minutes(req, rows, "ts_millis_open", "turnover")
 
     def get_client(self) -> FtshareClient:
         """获取当前线程独占的FtshareClient实例，避免多线程共享Session。"""
@@ -634,14 +623,15 @@ class FtshareDatafeed(BaseDatafeed):
             self.thread_local.client = client
         return client
 
-    def call_api(self, method_name: str, **kwargs: object) -> object:
+    def call_api(self, method_name: str, **kwargs: Any) -> list[dict[str, Any]]:
         """调用当前线程客户端的指定接口，并对限流与临时网关错误做指数退避重试。"""
         attempt: int = 0
         while True:
             try:
                 client: FtshareClient = self.get_client()
                 method: Callable = getattr(client, method_name)
-                return method(**kwargs)
+                rows: list[dict[str, Any]] = method(**kwargs)
+                return rows
             except FtshareHTTPError as ex:
                 should_retry: bool = (
                     ex.status_code in RETRY_STATUS_CODES
@@ -661,8 +651,8 @@ class FtshareDatafeed(BaseDatafeed):
     def fetch_windows(
         self,
         windows: list[tuple[datetime, datetime]],
-        worker: Callable[[tuple[datetime, datetime]], list[dict[str, object]]],
-    ) -> list[dict[str, object]]:
+        worker: Callable[[tuple[datetime, datetime]], list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
         """
         按时间窗口拉取历史数据并按原顺序拼接。
 
@@ -675,9 +665,9 @@ class FtshareDatafeed(BaseDatafeed):
             return worker(windows[0])
 
         worker_count: int = min(MAX_WORKERS, len(windows))
-        rows: list[dict[str, object]] = []
+        rows: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures: list[Future[list[dict[str, object]]]] = [
+            futures: list[Future[list[dict[str, Any]]]] = [
                 executor.submit(worker, window) for window in windows
             ]
             try:

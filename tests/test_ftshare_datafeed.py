@@ -1,6 +1,6 @@
 """FTShare 历史数据服务单元测试。"""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import threading
 
 import pytest
@@ -230,18 +230,20 @@ def test_stock_minute_parsing(
 
 
 def test_futures_minute_split_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证期货分钟 3 天分段、时间平移 1 分钟与 503 自动重试。"""
+    """验证期货分钟 3 天分段、开始时点不平移与 503 自动重试。"""
     monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.time_module.sleep", lambda _: None)
+    # 固定单线程避免两窗口并发竞争同一响应队列导致测试顺序不稳定
+    monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.MAX_WORKERS", 1)
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
 
-    win1_end: int = to_millis(datetime(2026, 11, 2, 9, 1, tzinfo=CHINA_TZ))
-    win2_end: int = to_millis(datetime(2026, 11, 5, 9, 1, tzinfo=CHINA_TZ))
+    win1_open: int = to_millis(datetime(2026, 11, 2, 9, 0, tzinfo=CHINA_TZ))
+    win2_open: int = to_millis(datetime(2026, 11, 5, 9, 0, tzinfo=CHINA_TZ))
     fake.responses["futures_minutes_single"] = [
         FtshareHTTPError(503, "https://example", "busy"),
         [
             {
-                "datetime": win1_end,
+                "datetime": win1_open,
                 "open": 3051.0,
                 "high": 3055.0,
                 "low": 3048.0,
@@ -253,7 +255,7 @@ def test_futures_minute_split_and_retry(monkeypatch: pytest.MonkeyPatch) -> None
         ],
         [
             {
-                "datetime": win2_end,
+                "datetime": win2_open,
                 "open": 3060.0,
                 "high": 3065.0,
                 "low": 3058.0,
@@ -265,11 +267,12 @@ def test_futures_minute_split_and_retry(monkeypatch: pytest.MonkeyPatch) -> None
         ],
     ]
 
+    req_end: datetime = datetime(2026, 11, 5, 15, 0, tzinfo=CHINA_TZ)
     req: HistoryRequest = HistoryRequest(
         symbol="rb2612",
         exchange=Exchange.SHFE,
         start=datetime(2026, 11, 1, 0, 0, tzinfo=CHINA_TZ),
-        end=datetime(2026, 11, 5, 15, 0, tzinfo=CHINA_TZ),
+        end=req_end,
         interval=Interval.MINUTE,
     )
     bars: list[BarData] = feed.query_bar_history(req)
@@ -278,7 +281,121 @@ def test_futures_minute_split_and_retry(monkeypatch: pytest.MonkeyPatch) -> None
     assert bars[1].datetime == datetime(2026, 11, 5, 9, 0, tzinfo=CHINA_TZ)
     assert bars[0].turnover == 3052000.0
     assert bars[0].open_interest == 5000.0
-    assert len(fake.calls) == 3
+    win1_end: int = to_millis(datetime(2026, 11, 3, 23, 59, 59, 999000, tzinfo=CHINA_TZ))
+    assert [params["end"] for _, params in fake.calls] == [
+        win1_end,
+        win1_end,
+        to_millis(req_end),
+    ]
+
+
+def test_futures_realtime_minute_keeps_open_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证期货历史与实时分钟合并时保持开始时点、按时间升序且历史优先。"""
+    fake: FakeFtshareClient = FakeFtshareClient()
+    feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
+
+    start: datetime = datetime(2026, 12, 7, 9, 0, tzinfo=CHINA_TZ)
+    end: datetime = datetime(2026, 12, 7, 15, 0, tzinfo=CHINA_TZ)
+    # 16:30 后历史分钟才覆盖当日，这里固定该时点以便同时合并历史与实时
+    now: datetime = datetime(2026, 12, 7, 17, 0, tzinfo=CHINA_TZ)
+    t_open: datetime = datetime(2026, 12, 7, 9, 0, tzinfo=CHINA_TZ)
+    t_gap: datetime = datetime(2026, 12, 7, 9, 1, tzinfo=CHINA_TZ)
+    t_dup: datetime = datetime(2026, 12, 7, 9, 2, tzinfo=CHINA_TZ)
+    t_latest: datetime = datetime(2026, 12, 7, 14, 33, tzinfo=CHINA_TZ)
+
+    fake.responses["futures_minutes_single"] = [
+        [
+            {
+                "datetime": to_millis(t_open),
+                "open": 3051.0,
+                "high": 3055.0,
+                "low": 3048.0,
+                "close": 3054.0,
+                "volume": 100,
+                "amount": 3052000.0,
+                "open_interest": 5000.0,
+            },
+            {
+                "datetime": to_millis(t_dup),
+                "open": 3055.0,
+                "high": 3056.0,
+                "low": 3054.0,
+                "close": 3055.5,
+                "volume": 80,
+                "amount": 2444400.0,
+                "open_interest": 5005.0,
+            },
+        ]
+    ]
+    fake.responses["futures_minutes_realtime"] = [
+        [
+            {
+                "symbol": "rb2612",
+                "items": [
+                    {
+                        "datetime": to_millis(t_gap),
+                        "open": 3054.0,
+                        "high": 3055.0,
+                        "low": 3053.0,
+                        "close": 3055.0,
+                        "volume": 50,
+                        "amount": 1527500.0,
+                        "open_interest": 5002.0,
+                    },
+                    {
+                        "datetime": to_millis(t_dup),
+                        "open": 3055.0,
+                        "high": 3056.0,
+                        "low": 3054.0,
+                        "close": 3999.0,
+                        "volume": 80,
+                        "amount": 2444400.0,
+                        "open_interest": 5005.0,
+                    },
+                    {
+                        "datetime": to_millis(t_latest),
+                        "open": 3060.0,
+                        "high": 3061.0,
+                        "low": 3059.0,
+                        "close": 3060.5,
+                        "volume": 10,
+                        "amount": 306050.0,
+                        "open_interest": 5010.0,
+                    },
+                ],
+            }
+        ]
+    ]
+
+    req: HistoryRequest = HistoryRequest(
+        symbol="rb2612",
+        exchange=Exchange.SHFE,
+        start=start,
+        end=end,
+        interval=Interval.MINUTE,
+    )
+    resolved: ResolvedInstrument | None = resolve_instrument(
+        req.symbol,
+        req.exchange,
+        start,
+        end,
+    )
+    assert resolved is not None
+    bars: list[BarData] = feed.query_futures_minute_bars(
+        req,
+        resolved,
+        start,
+        end,
+        now,
+    )
+    assert [bar.datetime for bar in bars] == [t_open, t_gap, t_dup, t_latest]
+    assert bars[2].close_price == 3055.5
+    assert [name for name, _ in fake.calls] == [
+        "futures_minutes_single",
+        "futures_minutes_realtime",
+    ]
 
 
 def test_futures_daily_dominant_uses_v1_and_all_pages(
@@ -390,6 +507,12 @@ def test_today_appends_realtime_minute(
     )
     bars: list[BarData] = feed.query_bar_history(req_min)
     assert len(bars) == 2
+    assert bars[0].datetime == finished_end - timedelta(minutes=1)
+    unfinished_end: datetime = datetime.fromtimestamp(
+        unfinished_end_ms / 1000.0,
+        tz=CHINA_TZ,
+    )
+    assert bars[1].datetime == unfinished_end - timedelta(minutes=1)
     assert bars[0].close_price == 43.05
     assert bars[1].close_price == 43.05
     assert [name for name, _ in fake.calls] == [
