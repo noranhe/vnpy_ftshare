@@ -119,7 +119,6 @@ class ResolvedInstrument:
 
     kind: AssetKind
     ft_symbol: str
-    is_dominant: bool = False
 
 
 def to_china_tz(dt: datetime) -> datetime:
@@ -185,14 +184,6 @@ def resolve_instrument(
         suffix: str = symbol[first_digit:]
         if not product.isalpha() or not suffix.isdigit():
             return None
-
-        # 9999主力连续合约仅透传，不做额外别名映射
-        if suffix == "9999":
-            return ResolvedInstrument(
-                kind=AssetKind.FUTURES,
-                ft_symbol=symbol,
-                is_dominant=True,
-            )
 
         # 郑商所三位年月合约按查询区间补全为四位年月
         if exchange == Exchange.CZCE and len(suffix) == 3:
@@ -357,13 +348,9 @@ class FtshareDatafeed(BaseDatafeed):
             output(f"FTShare查询K线数据失败：不支持的合约代码{req.vt_symbol}")
             return []
 
-        # 检查时间周期（主连9999仅支持日线）
+        # 检查时间周期
         interval: Interval = cast(Interval, req.interval)
         if interval not in SUPPORTED_INTERVALS:
-            output(f"FTShare查询K线数据失败：不支持的时间周期{interval.value}")
-            return []
-
-        if resolved.is_dominant and interval == Interval.MINUTE:
             output(f"FTShare查询K线数据失败：不支持的时间周期{interval.value}")
             return []
 
@@ -393,17 +380,11 @@ class FtshareDatafeed(BaseDatafeed):
         end: datetime,
     ) -> list[BarData]:
         """查询期货（含9999主连）历史日K数据。"""
-        # 9999主力连续合约需要指定v1切换规则
-        rule_version: str | None = None
-        if resolved.is_dominant:
-            rule_version = "v1"
-
         rows: list[dict[str, Any]] = self.call_api(
             "futures_daily_kline",
             symbol=resolved.ft_symbol,
             start_date=start.strftime("%Y%m%d"),
             end_date=end.strftime("%Y%m%d"),
-            rule_version=rule_version,
             all_pages=True,
             page_size=FUTURES_DAILY_PAGE_SIZE,
             as_dataframe=False,

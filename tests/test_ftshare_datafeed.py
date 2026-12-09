@@ -107,20 +107,20 @@ def _make_feed(
 
 
 @pytest.mark.parametrize(
-    ("symbol", "exchange", "expected_kind", "expected_symbol", "expected_dom"),
+    ("symbol", "exchange", "expected_kind", "expected_symbol"),
     [
-        ("600036", Exchange.SSE, AssetKind.STOCK, "600036.SH", False),
-        ("000001", Exchange.SZSE, AssetKind.STOCK, "000001.SZ", False),
-        ("920000", Exchange.BSE, AssetKind.STOCK, "920000.BJ", False),
-        ("510300", Exchange.SSE, AssetKind.ETF, "510300.SH", False),
-        ("158000", Exchange.SZSE, AssetKind.ETF, "158000.SZ", False),
-        ("000300", Exchange.SSE, AssetKind.INDEX, "000300.SH", False),
-        ("399001", Exchange.SZSE, AssetKind.INDEX, "399001.SZ", False),
-        ("899050", Exchange.BSE, AssetKind.INDEX, "899050.BJ", False),
-        ("113042", Exchange.SSE, AssetKind.CONVERTIBLE_BOND, "113042.SH", False),
-        ("123107", Exchange.SZSE, AssetKind.CONVERTIBLE_BOND, "123107.SZ", False),
-        ("rb2612", Exchange.SHFE, AssetKind.FUTURES, "rb2612", False),
-        ("rb9999", Exchange.SHFE, AssetKind.FUTURES, "rb9999", True),
+        ("600036", Exchange.SSE, AssetKind.STOCK, "600036.SH"),
+        ("000001", Exchange.SZSE, AssetKind.STOCK, "000001.SZ"),
+        ("920000", Exchange.BSE, AssetKind.STOCK, "920000.BJ"),
+        ("510300", Exchange.SSE, AssetKind.ETF, "510300.SH"),
+        ("158000", Exchange.SZSE, AssetKind.ETF, "158000.SZ"),
+        ("000300", Exchange.SSE, AssetKind.INDEX, "000300.SH"),
+        ("399001", Exchange.SZSE, AssetKind.INDEX, "399001.SZ"),
+        ("899050", Exchange.BSE, AssetKind.INDEX, "899050.BJ"),
+        ("113042", Exchange.SSE, AssetKind.CONVERTIBLE_BOND, "113042.SH"),
+        ("123107", Exchange.SZSE, AssetKind.CONVERTIBLE_BOND, "123107.SZ"),
+        ("rb2612", Exchange.SHFE, AssetKind.FUTURES, "rb2612"),
+        ("rb9999", Exchange.SHFE, AssetKind.FUTURES, "rb9999"),
     ],
 )
 def test_resolve_instrument(
@@ -128,7 +128,6 @@ def test_resolve_instrument(
     exchange: Exchange,
     expected_kind: AssetKind,
     expected_symbol: str,
-    expected_dom: bool,
 ) -> None:
     """验证各品种代码与交易所的路由结果。"""
     start: datetime = datetime(2026, 1, 1, tzinfo=CHINA_TZ)
@@ -142,13 +141,12 @@ def test_resolve_instrument(
     assert resolved is not None
     assert resolved.kind == expected_kind
     assert resolved.ft_symbol == expected_symbol
-    assert resolved.is_dominant is expected_dom
 
 
 def test_unsupported_symbol_and_interval_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证不支持的代码、周期及 9999 主连查分钟时的错误提示。"""
+    """验证不支持的代码与周期时的错误提示。"""
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
 
@@ -173,18 +171,48 @@ def test_unsupported_symbol_and_interval_output(
     )
     assert feed.query_bar_history(req_bad_intv, logs_interval.append) == []
     assert logs_interval == ["FTShare查询K线数据失败：不支持的时间周期1h"]
+    assert fake.calls == []
 
-    logs_dom_min: list[str] = []
-    req_dom_min: HistoryRequest = HistoryRequest(
+
+def test_futures_dominant_minute_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证期货 9999 主连 1 分钟查询直接走期货分钟链路。"""
+    fake: FakeFtshareClient = FakeFtshareClient()
+    feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
+
+    bar_dt: datetime = datetime(2026, 11, 2, 9, 0, tzinfo=CHINA_TZ)
+    fake.responses["futures_minutes_single"] = [
+        [
+            {
+                "datetime": to_millis(bar_dt),
+                "open": 3028.0,
+                "high": 3029.0,
+                "low": 3027.0,
+                "close": 3027.0,
+                "volume": 2366,
+                "amount": 71642940.0,
+                "open_interest": 1540126.0,
+            }
+        ]
+    ]
+
+    req: HistoryRequest = HistoryRequest(
         symbol="rb9999",
         exchange=Exchange.SHFE,
-        start=datetime(2026, 11, 1, tzinfo=CHINA_TZ),
-        end=datetime(2026, 11, 10, tzinfo=CHINA_TZ),
+        start=datetime(2026, 11, 2, 9, 0, tzinfo=CHINA_TZ),
+        end=datetime(2026, 11, 2, 15, 0, tzinfo=CHINA_TZ),
         interval=Interval.MINUTE,
     )
-    assert feed.query_bar_history(req_dom_min, logs_dom_min.append) == []
-    assert logs_dom_min == ["FTShare查询K线数据失败：不支持的时间周期1m"]
-    assert fake.calls == []
+    bars: list[BarData] = feed.query_bar_history(req)
+    assert len(bars) == 1
+    assert bars[0].symbol == "rb9999"
+    assert bars[0].datetime == bar_dt
+    assert bars[0].open_interest == 1540126.0
+    call_name, call_kwargs = fake.calls[0]
+    assert call_name == "futures_minutes_single"
+    assert call_kwargs["symbol"] == "rb9999"
+    assert "rule_version" not in call_kwargs
 
 
 def test_stock_minute_parsing(
@@ -402,10 +430,10 @@ def test_futures_realtime_minute_keeps_open_timestamp(
     ]
 
 
-def test_futures_daily_dominant_uses_v1_and_all_pages(
+def test_futures_daily_dominant_uses_all_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证期货 9999 主连日 K 传入 rule_version='v1' 与全分页参数。"""
+    """验证期货 9999 主连日 K 与普通期货一样使用全分页参数。"""
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
 
@@ -436,7 +464,7 @@ def test_futures_daily_dominant_uses_v1_and_all_pages(
     assert bars[0].datetime == datetime(2026, 11, 20, 0, 0, tzinfo=CHINA_TZ)
     call_name, call_kwargs = fake.calls[0]
     assert call_name == "futures_daily_kline"
-    assert call_kwargs["rule_version"] == "v1"
+    assert "rule_version" not in call_kwargs
     assert call_kwargs["all_pages"] is True
     assert call_kwargs["page_size"] == 500
 
@@ -539,14 +567,13 @@ def test_init_probes_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fake_ok.calls == [("nth_trade_date", {"n": 1})]
 
     fake_err: FakeFtshareClient = FakeFtshareClient()
-    fake_err.responses["nth_trade_date"] = [
-        FtshareHTTPError(401, "https://example", "HTTP 401: invalid api key")
-    ]
+    err: FtshareHTTPError = FtshareHTTPError(401, "https://example", "invalid api key")
+    fake_err.responses["nth_trade_date"] = [err]
     feed_err: FtshareDatafeed = _make_feed(monkeypatch, fake_err)
     feed_err.inited = False
 
     logs_err: list[str] = []
     assert feed_err.init(logs_err.append) is False
     assert feed_err.inited is False
-    assert logs_err == ["FTShare数据服务初始化失败：HTTP 401: invalid api key"]
+    assert logs_err == [f"FTShare数据服务初始化失败：{err}"]
 
