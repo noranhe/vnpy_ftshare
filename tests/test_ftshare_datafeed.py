@@ -639,6 +639,7 @@ def test_infer_czce_year(
 
 
 def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证证券日K查询起止补全到当天00:00和23:59:59，并解析为00:00。"""
     monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.MAX_WORKERS", 1)
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
@@ -673,8 +674,8 @@ def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) ->
     req: HistoryRequest = HistoryRequest(
         symbol="600036",
         exchange=Exchange.SSE,
-        start=datetime(2024, 1, 1, tzinfo=CHINA_TZ),
-        end=datetime(2025, 3, 1, tzinfo=CHINA_TZ),
+        start=datetime(2024, 1, 1, 16, 0, tzinfo=CHINA_TZ),
+        end=datetime(2025, 3, 1, 0, 0, tzinfo=CHINA_TZ),
         interval=Interval.DAILY,
     )
     bars: list[BarData] = feed.query_bar_history(req)
@@ -691,6 +692,12 @@ def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) ->
         and params["symbol"] == "600036.SH"
         and params["interval_unit"] == "day"
         for name, params in fake.calls
+    )
+    assert fake.calls[0][1]["since_ts_millis"] == to_millis(
+        datetime(2024, 1, 1, 0, 0, tzinfo=CHINA_TZ)
+    )
+    assert fake.calls[1][1]["until_ts_millis"] == to_millis(
+        datetime(2025, 3, 1, 23, 59, 59, 999000, tzinfo=CHINA_TZ)
     )
 
 

@@ -422,10 +422,15 @@ class FtshareDatafeed(BaseDatafeed):
         end: datetime,
     ) -> list[BarData]:
         """查询沪深京证券历史日K数据。"""
+        # FTShare证券日K原始时间戳在15:00，查询起止扩展到当天00:00和23:59:59，避免漏掉首尾日
+        day_start: datetime = datetime.combine(start.date(), time.min, tzinfo=CHINA_TZ)
+        day_end: datetime = datetime.combine(
+            end.date(), time(23, 59, 59, 999000), tzinfo=CHINA_TZ
+        )
         # 服务端证券日K单次限制12个自然月，按360自然日切分并发拉取
         method_name: str = SECURITY_DAILY_METHODS[resolved.kind]
         windows: list[tuple[datetime, datetime]] = split_calendar_windows(
-            start, end, SECURITY_DAILY_WINDOW_DAYS
+            day_start, day_end, SECURITY_DAILY_WINDOW_DAYS
         )
 
         def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
