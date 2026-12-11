@@ -363,14 +363,8 @@ class FtshareDatafeed(BaseDatafeed):
             return self.query_security_daily_bars(req, resolved, start, end)
 
         if resolved.kind == AssetKind.FUTURES:
-            bars: list[BarData] = self.query_futures_minute_bars(
-                req, resolved, start, end, now
-            )
-        else:
-            bars = self.query_security_minute_bars(req, resolved, start, end, now)
-
-        # 实时接口返回整个交易日，期货夜盘也可能出现在响应里
-        return [bar for bar in bars if start <= bar.datetime <= end]
+            return self.query_futures_minute_bars(req, resolved, start, end, now)
+        return self.query_security_minute_bars(req, resolved, start, end, now)
 
     def query_tick_history(
         self,
