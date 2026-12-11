@@ -1,6 +1,6 @@
 """FTShare 历史数据服务单元测试。"""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 import threading
 
 import pytest
@@ -18,6 +18,16 @@ from vnpy_ftshare.ftshare_datafeed import (
     resolve_instrument,
     split_calendar_windows,
 )
+
+
+@pytest.fixture(autouse=True)
+def fixed_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> "FixedDateTime":
+            return cls(2026, 12, 7, 10, tzinfo=CHINA_TZ).astimezone(tz)
+
+    monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.datetime", FixedDateTime)
 
 
 def to_millis(moment: datetime) -> int:
@@ -259,6 +269,13 @@ def test_stock_minute_parsing(
     assert bar.turnover == 365500802.1
     assert "adjust_kind" not in fake.calls[0][1]
     assert "limit" not in fake.calls[0][1]
+    assert req_min.end is not None
+    assert fake.calls[0][1]["since_ts_millis"] == to_millis(
+        req_min.start + timedelta(minutes=1)
+    )
+    assert fake.calls[0][1]["until_ts_millis"] == to_millis(
+        req_min.end + timedelta(minutes=1)
+    )
 
 
 def test_futures_minute_split_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -483,74 +500,88 @@ def test_split_calendar_windows_non_overlapping() -> None:
     assert windows[2][1] == end
 
 
-def test_today_appends_realtime_minute(
+@pytest.mark.parametrize("is_futures", [False, True])
+def test_today_realtime_minutes_respect_request_bounds(
     monkeypatch: pytest.MonkeyPatch,
+    is_futures: bool,
 ) -> None:
-    """验证结束时间覆盖今日时补充实时分钟。"""
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
-
-    now: datetime = datetime.now(CHINA_TZ)
-    today_start: datetime = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    finished_end: datetime = now.replace(second=0, microsecond=0)
-    finished_open: datetime = finished_end.replace(second=0, microsecond=0)
-    unfinished_end_ms: int = to_millis(finished_end) + 120000
-    finished_end_ms: int = to_millis(finished_end)
-    finished_open_ms: int = finished_end_ms - 60000
-
-    fake.responses["stock_minutes"] = [[]]
-    fake.responses["stock_realtime_minute_kline"] = [
-        [
-            {
-                "symbol": "600036.SH",
-                "items": [
-                    {
-                        "open": "43.0000",
-                        "high": "43.1000",
-                        "low": "42.9000",
-                        "close": "43.0500",
-                        "volume": 1000,
-                        "turnover": "43050.0000",
-                        "ts_millis_open": finished_open_ms,
-                        "ts_millis": finished_end_ms,
-                    },
-                    {
-                        "open": "43.0500",
-                        "high": "43.0500",
-                        "low": "43.0500",
-                        "close": "43.0500",
-                        "volume": 0,
-                        "turnover": "0.0000",
-                        "ts_millis_open": unfinished_end_ms - 60000,
-                        "ts_millis": unfinished_end_ms,
-                    },
-                ],
-                "total": 2,
-            }
-        ]
+    start: datetime = datetime(2026, 12, 7, 9, 35, tzinfo=CHINA_TZ)
+    end: datetime = start + timedelta(minutes=1)
+    symbol, exchange = ("rb2701", Exchange.SHFE) if is_futures else ("600036", Exchange.SSE)
+    realtime_method: str = (
+        "futures_minutes_realtime" if is_futures else "stock_realtime_minute_kline"
+    )
+    time_key: str = "datetime" if is_futures else "ts_millis_open"
+    turnover_key: str = "amount" if is_futures else "turnover"
+    rows: list[dict[str, int | str]] = [
+        {
+            "open": "43.00",
+            "high": "43.10",
+            "low": "42.90",
+            "close": "43.05",
+            "volume": 1000,
+            turnover_key: "43050.00",
+            time_key: to_millis(start + timedelta(minutes=offset)),
+        }
+        for offset in (2, -1, 1, 0)
     ]
+    fake.responses[realtime_method] = [[{"items": rows}]]
 
-    req_min: HistoryRequest = HistoryRequest(
-        symbol="600036",
-        exchange=Exchange.SSE,
-        start=today_start,
-        end=finished_open,
+    request = HistoryRequest(
+        symbol=symbol,
+        exchange=exchange,
+        start=start,
+        end=end,
         interval=Interval.MINUTE,
     )
-    bars: list[BarData] = feed.query_bar_history(req_min)
-    assert len(bars) == 2
-    assert bars[0].datetime == finished_end - timedelta(minutes=1)
-    unfinished_end: datetime = datetime.fromtimestamp(
-        unfinished_end_ms / 1000.0,
-        tz=CHINA_TZ,
-    )
-    assert bars[1].datetime == unfinished_end - timedelta(minutes=1)
-    assert bars[0].close_price == 43.05
-    assert bars[1].close_price == 43.05
-    assert [name for name, _ in fake.calls] == [
-        "stock_minutes",
-        "stock_realtime_minute_kline",
+    bars: list[BarData] = feed.query_bar_history(request)
+    assert [bar.datetime for bar in bars] == [start, end]
+    assert [bar.turnover for bar in bars] == [43050.0, 43050.0]
+    # 期货历史端在 16:30 前不接受当日请求。
+    expected_calls: list[str] = [] if is_futures else ["stock_minutes"]
+    assert [name for name, _ in fake.calls] == [*expected_calls, realtime_method]
+
+
+def test_previous_trading_day_night_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake: FakeFtshareClient = FakeFtshareClient()
+    feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
+    start: datetime = datetime(2026, 12, 4, 21, tzinfo=CHINA_TZ)
+    morning: datetime = datetime(2026, 12, 7, 9, tzinfo=CHINA_TZ)
+    rows: list[dict[str, int]] = [
+        {
+            "datetime": to_millis(moment),
+            "open": 3000,
+            "high": 3000,
+            "low": 3000,
+            "close": 3000,
+            "volume": 1,
+            "amount": 30000,
+        }
+        for moment in (start, morning)
     ]
+    fake.responses["futures_minutes_realtime"] = [[{"items": rows}]]
+    night_request: HistoryRequest = HistoryRequest(
+        "rb2701", Exchange.SHFE, start, start + timedelta(minutes=5), Interval.MINUTE
+    )
+
+    assert [bar.datetime for bar in feed.query_bar_history(night_request)] == [start]
+    assert [name for name, _ in fake.calls] == [
+        "futures_minutes_single",
+        "futures_minutes_realtime",
+    ]
+
+    fake.calls.clear()
+    day_request: HistoryRequest = HistoryRequest(
+        "rb2701",
+        Exchange.SHFE,
+        datetime(2026, 12, 4, 14, tzinfo=CHINA_TZ),
+        datetime(2026, 12, 4, 15, tzinfo=CHINA_TZ),
+        Interval.MINUTE,
+    )
+    assert feed.query_bar_history(day_request) == []
+    assert [name for name, _ in fake.calls] == ["futures_minutes_single"]
 
 
 def test_init_probes_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

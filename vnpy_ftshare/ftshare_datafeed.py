@@ -109,6 +109,7 @@ FUTURES_DAILY_PAGE_SIZE: int = 500
 
 # 期货历史分钟在16:30前不可查当日数据
 FUTURES_HISTORY_READY_TIME: time = time(16, 30)
+FUTURES_NIGHT_OPEN: time = time(21)
 
 CHINA_TZ: ZoneInfo = ZoneInfo("Asia/Shanghai")
 
@@ -361,8 +362,14 @@ class FtshareDatafeed(BaseDatafeed):
             return self.query_security_daily_bars(req, resolved, start, end)
 
         if resolved.kind == AssetKind.FUTURES:
-            return self.query_futures_minute_bars(req, resolved, start, end, now)
-        return self.query_security_minute_bars(req, resolved, start, end, now)
+            bars: list[BarData] = self.query_futures_minute_bars(
+                req, resolved, start, end, now
+            )
+        else:
+            bars = self.query_security_minute_bars(req, resolved, start, end, now)
+
+        # 实时接口返回整个交易日，期货夜盘也可能出现在响应里
+        return [bar for bar in bars if start <= bar.datetime <= end]
 
     def query_tick_history(
         self,
@@ -473,7 +480,15 @@ class FtshareDatafeed(BaseDatafeed):
         )
 
         if end.date() < now.date():
-            return history_bars
+            # 当前交易日的夜盘最早始于上周五21:00（周一/周日）或前一日21:00
+            lookback_days: int = {0: 3, 6: 2}.get(now.weekday(), 1)
+            night_start: datetime = datetime.combine(
+                now.date() - timedelta(days=lookback_days),
+                FUTURES_NIGHT_OPEN,
+                tzinfo=CHINA_TZ,
+            )
+            if end < night_start:
+                return history_bars
 
         intraday_bars: list[BarData] = self.query_futures_intraday_minutes(
             req, resolved
@@ -564,9 +579,11 @@ class FtshareDatafeed(BaseDatafeed):
     ) -> list[BarData]:
         """查询沪深京证券历史1分钟K线。"""
         # 服务端证券分钟单次限制30天，按29自然日切分并发拉取
+        # 证券历史接口按收盘时点过滤，VeighNa请求使用开始时点，需整体后移1分钟
+        minute: timedelta = timedelta(minutes=1)
         method_name: str = SECURITY_MINUTE_METHODS[resolved.kind]
         windows: list[tuple[datetime, datetime]] = split_calendar_windows(
-            start, end, SECURITY_MINUTE_WINDOW_DAYS
+            start + minute, end + minute, SECURITY_MINUTE_WINDOW_DAYS
         )
 
         def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
