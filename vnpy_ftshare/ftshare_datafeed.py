@@ -258,8 +258,9 @@ def parse_minutes(
         ts_ms: int = int(row[time_key])
         dt: datetime = datetime.fromtimestamp(ts_ms / 1000.0, tz=CHINA_TZ)
         open_interest: float = 0.0
-        if "open_interest" in row:
-            open_interest = float(row["open_interest"])
+        raw_open_interest: Any = row.get("open_interest")
+        if raw_open_interest is not None:
+            open_interest = float(raw_open_interest)
         bar: BarData = BarData(
             symbol=req.symbol,
             exchange=req.exchange,

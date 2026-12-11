@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, tzinfo
 import threading
 
 import pytest
+import requests
 
 from ftshare.exceptions import FtshareHTTPError
 from vnpy.trader.constant import Exchange, Interval
@@ -12,9 +13,12 @@ from vnpy.trader.object import BarData, HistoryRequest
 from vnpy_ftshare import Datafeed
 from vnpy_ftshare.ftshare_datafeed import (
     CHINA_TZ,
+    MAX_RETRIES,
     AssetKind,
     FtshareDatafeed,
     ResolvedInstrument,
+    infer_czce_year,
+    parse_minutes,
     resolve_instrument,
     split_calendar_windows,
 )
@@ -131,6 +135,7 @@ def _make_feed(
         ("123107", Exchange.SZSE, AssetKind.CONVERTIBLE_BOND, "123107.SZ"),
         ("rb2612", Exchange.SHFE, AssetKind.FUTURES, "rb2612"),
         ("rb9999", Exchange.SHFE, AssetKind.FUTURES, "rb9999"),
+        ("AP612", Exchange.CZCE, AssetKind.FUTURES, "AP2612"),
     ],
 )
 def test_resolve_instrument(
@@ -607,4 +612,176 @@ def test_init_probes_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert feed_err.init(logs_err.append) is False
     assert feed_err.inited is False
     assert logs_err == [f"FTShare数据服务初始化失败：{err}"]
+
+
+@pytest.mark.parametrize(
+    ("year_digit", "start_year", "end_year", "expected"),
+    [
+        (0, 2029, 2030, 30),
+        (6, 2020, 2021, 26),
+    ],
+)
+def test_infer_czce_year(
+    year_digit: int,
+    start_year: int,
+    end_year: int,
+    expected: int,
+) -> None:
+    assert infer_czce_year(year_digit, start_year, end_year) == expected
+
+
+def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.MAX_WORKERS", 1)
+    fake: FakeFtshareClient = FakeFtshareClient()
+    feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
+
+    day1: datetime = datetime(2024, 1, 2, 15, 0, tzinfo=CHINA_TZ)
+    day2: datetime = datetime(2025, 2, 28, 15, 0, tzinfo=CHINA_TZ)
+    fake.responses["stock_candlesticks"] = [
+        [
+            {
+                "ts_millis": to_millis(day1),
+                "open": "28.10",
+                "high": "28.50",
+                "low": "27.90",
+                "close": "28.30",
+                "volume": 100000,
+                "turnover": "2820000.00",
+            }
+        ],
+        [
+            {
+                "ts_millis": to_millis(day2),
+                "open": "41.00",
+                "high": "41.60",
+                "low": "40.80",
+                "close": "41.20",
+                "volume": 200000,
+                "turnover": "8240000.00",
+            }
+        ],
+    ]
+
+    req: HistoryRequest = HistoryRequest(
+        symbol="600036",
+        exchange=Exchange.SSE,
+        start=datetime(2024, 1, 1, tzinfo=CHINA_TZ),
+        end=datetime(2025, 3, 1, tzinfo=CHINA_TZ),
+        interval=Interval.DAILY,
+    )
+    bars: list[BarData] = feed.query_bar_history(req)
+    assert [bar.datetime for bar in bars] == [
+        datetime(2024, 1, 2, tzinfo=CHINA_TZ),
+        datetime(2025, 2, 28, tzinfo=CHINA_TZ),
+    ]
+    assert bars[0].open_price == 28.1
+    assert bars[0].turnover == 2820000.0
+    assert bars[0].open_interest == 0.0
+    assert len(fake.calls) == 2
+    assert all(
+        name == "stock_candlesticks"
+        and params["symbol"] == "600036.SH"
+        and params["interval_unit"] == "day"
+        for name, params in fake.calls
+    )
+
+
+def test_parse_minutes_ignores_none_open_interest() -> None:
+    dt: datetime = datetime(2026, 11, 20, 9, 30, tzinfo=CHINA_TZ)
+    req: HistoryRequest = HistoryRequest(
+        symbol="600036",
+        exchange=Exchange.SSE,
+        start=dt,
+        end=dt,
+        interval=Interval.MINUTE,
+    )
+    bars: list[BarData] = parse_minutes(
+        req,
+        [
+            {
+                "ts_millis_open": to_millis(dt),
+                "open": "43.77",
+                "high": "43.89",
+                "low": "43.62",
+                "close": "43.65",
+                "volume": 1000,
+                "turnover": "43650.00",
+                "open_interest": None,
+            }
+        ],
+        "ts_millis_open",
+        "turnover",
+    )
+    assert len(bars) == 1
+    assert bars[0].open_interest == 0.0
+
+
+def test_call_api_error_handling_and_retry_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.time_module.sleep", lambda _: None)
+
+    fake_400: FakeFtshareClient = FakeFtshareClient()
+    fake_400.responses["futures_daily_kline"] = [
+        FtshareHTTPError(400, "https://example", "bad request")
+    ]
+    feed_400: FtshareDatafeed = _make_feed(monkeypatch, fake_400)
+    with pytest.raises(FtshareHTTPError):
+        feed_400.call_api("futures_daily_kline", symbol="rb2612")
+    assert len(fake_400.calls) == 1
+
+    fake_503: FakeFtshareClient = FakeFtshareClient()
+    fake_503.responses["futures_daily_kline"] = [
+        FtshareHTTPError(503, "https://example", "busy")
+        for _ in range(MAX_RETRIES + 1)
+    ]
+    feed_503: FtshareDatafeed = _make_feed(monkeypatch, fake_503)
+    with pytest.raises(FtshareHTTPError):
+        feed_503.call_api("futures_daily_kline", symbol="rb2612")
+    assert len(fake_503.calls) == MAX_RETRIES + 1
+
+    fake_net: FakeFtshareClient = FakeFtshareClient()
+    fake_net.responses["futures_daily_kline"] = [
+        requests.ConnectionError("timeout")
+        for _ in range(MAX_RETRIES + 1)
+    ]
+    feed_net: FtshareDatafeed = _make_feed(monkeypatch, fake_net)
+    with pytest.raises(requests.ConnectionError):
+        feed_net.call_api("futures_daily_kline", symbol="rb2612")
+    assert len(fake_net.calls) == MAX_RETRIES + 1
+
+
+def test_fetch_windows_aborts_on_worker_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.MAX_WORKERS", 1)
+    fake: FakeFtshareClient = FakeFtshareClient()
+    feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
+
+    win1_open: int = to_millis(datetime(2026, 11, 2, 9, 0, tzinfo=CHINA_TZ))
+    fake.responses["futures_minutes_single"] = [
+        [
+            {
+                "datetime": win1_open,
+                "open": 3051.0,
+                "high": 3055.0,
+                "low": 3048.0,
+                "close": 3054.0,
+                "volume": 100,
+                "amount": 3052000.0,
+                "open_interest": 5000.0,
+            }
+        ],
+        FtshareHTTPError(400, "https://example", "window failed"),
+    ]
+    req: HistoryRequest = HistoryRequest(
+        symbol="rb2612",
+        exchange=Exchange.SHFE,
+        start=datetime(2026, 11, 1, 0, 0, tzinfo=CHINA_TZ),
+        end=datetime(2026, 11, 5, 15, 0, tzinfo=CHINA_TZ),
+        interval=Interval.MINUTE,
+    )
+    with pytest.raises(FtshareHTTPError):
+        feed.query_bar_history(req)
+    assert len(fake.calls) == 2
 
